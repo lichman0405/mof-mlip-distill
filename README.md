@@ -18,12 +18,28 @@ Standalone 1B + 2B machine-learning interatomic potential (MLIP) self-distillati
 
 No C++ or Fortran compiler is required. Exact multi-image periodic minimum-image and hard-core overlap checks are implemented in vectorized NumPy for arbitrary orthorhombic, hexagonal (e.g., 120°), and triclinic cells, matching `cuda-mof-gcmc/include/hard_core.hpp`.
 
+For complete CLI flags, YAML options, output fields, and runnable workflow recipes, see the documentation: **[English Usage Guide](docs/usage.md)** | **[中文使用文档](docs/usage.zh-CN.md)**.
+
+## Use Cases and Interface Coverage
+
+This tool bridges direct MLIP adsorption sampling (accurate, but expensive per step) and generic classical force fields like UFF/DREIDING (fast, but often unreliable on open metal sites, polar groups, or uncommon metals without bespoke charges/parameters):
+
+| Use case | How it fits | Available today |
+| --- | --- | --- |
+| **Proposal potential for MLIP GCMC / Nested MC** | Generate high-probability candidate moves cheaply and reweight/accept with the exact target MLIP so the true Boltzmann distribution is preserved | CLI `run` / `derive-1b` + `.npz`/`.json` output (pair with an external engine such as `cuda-mof-gcmc`) |
+| **Zero-loading Widom insertion ($K_H$, $Q_{st}^0$) & screening** | Evaluate large batches of rigid single-molecule insertions without precomputing CIF partial charges (electroneutral Ewald fits effective charges automatically) | CLI `run` builds the grid; Widom loop via Python API (see [docs/usage.md](docs/usage.md#recipe-widom-insertion)) |
+| **Binding-site mapping & DFT initial guesses** | Inspect low-energy pockets in 3D (VESTA) or pre-rank rigid poses before DFT relaxation instead of manual placement | CLI `export-cube` for VESTA; pose ranking via Python API (see [docs/usage.md](docs/usage.md#recipe-rank-low-energy-adsorption-sites)) |
+| **Multi-temperature / multi-pressure reuse** | Distilled potentials depend only on framework, guest, and model weights—fit once, reuse across full isotherms via SHA-256 disk caching | CLI `run` (automatic cache reuse) |
+| **Side-by-side comparison across MLIPs** | Swap MACE, SevenNet, Orb, MatterSim, or fine-tuned checkpoints through the ASE wrapper to compare energy landscapes and 2B residuals | CLI `run` + `inspect` / `export-2b` + Python comparison snippet |
+| **Fast approximate adsorption isotherms** | Feed `.npz` grids and the 2B LUT directly into a rigid-body GCMC engine for exploratory trends (reweight with the target MLIP for production accuracy) | External GCMC engine reading `.npz` + `.json` |
+
 ## Scope and Limitations
 
 This library produces an **energy-only surrogate for rigid molecules**, intended for rigid-body Monte Carlo (GCMC / Nested MC), Widom insertion, pore binding-site scoring, and rapid screening.
 
 - **Do not use it for molecular dynamics (MD) or gradient-based geometry optimization.** The 1B grid evaluator uses 4-point periodic Lagrange tricubic interpolation, which is $O(h^4)$-accurate for energies but has discontinuous first derivatives across voxel boundaries (and falls back to trilinear interpolation whenever any stencil value reaches `5.0e4 K` to suppress Gibbs ringing).
-- Both framework and guest are assumed rigid. `DistilledPotential.eval_ase()` raises a `ValueError` if any guest deviates from the rigid template by more than `0.05 Å` RMSD.
+- **Do not use it for strongly flexible frameworks or flexible chain guests.** Breathing/gate-opening MOFs and molecules with significant conformational freedom violate the rigid-body assumption. `DistilledPotential.eval_ase()` raises a `ValueError` if any guest deviates from the rigid template by more than `0.05 Å` RMSD.
+- **Do not use it for chemisorption.** Bond breaking/formation or proton transfer (e.g., reactive capture or dissociative adsorption) is outside the model's scope.
 - The 2B table is a 1D isotropic correction in center-of-mass distance meant to capture average pore-mediated screening and dispersion residuals, not explicit anisotropic many-body interactions.
 
 ## Installation
