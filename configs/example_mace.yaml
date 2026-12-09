@@ -1,0 +1,72 @@
+# Example YAML configuration using the accelerated MACE + D3(BJ) backend.
+# Default hyperparameters match the cuda-mof-gcmc v1.4 distillation setup.
+
+seed: 20260001
+
+framework:
+  cif_path: path/to/Mg-MOF-74.cif
+  # Use "auto" to expand the supercell until 0.48 * min_perp_width >= auto_min_r_cut_gg_A,
+  # or specify explicit integers such as [1, 1, 2].
+  supercell: auto
+  auto_min_r_cut_gg_A: 6.5
+  # CIF partial charges are ignored by default (the electroneutral Ewald fit does not need them).
+  use_cif_charges_for_sampling: false
+
+guest:
+  # Built-in presets: co2, co2_epm2, ch4, n2, h2, ar, h2o, nh3
+  preset: co2
+  # To load a custom rigid guest from YAML or JSON instead, set:
+  # file: path/to/custom_guest.yaml
+
+hard_core:
+  fw_h_A: 1.20
+  fw_heavy_A: 1.48
+  gg_A: 0.50
+
+one_body:
+  n_samples: 1200
+  r_cut_A: 8.0
+  r_on_A: 6.5
+  sigma_rbf_A: 0.34
+  ewald_alpha: 0.30
+  k_max: 2.0
+
+two_body:
+  enabled: true
+  n_samples: 192
+  s_lj_bounds: [0.65, 1.50]
+  s_q2_bounds: [0.50, 1.50]
+  lut_clip_K: 400.0
+  lut_bins: 128
+  # Set cv_folds: 5 to run 5-fold cross-validation on the deployed LUT (0 disables CV).
+  cv_folds: 5
+  # Warn if a manual supercell gives r_cut_gg < 4.5 A; set strict_supercell: true to abort instead.
+  min_recommended_r_cut_A: 4.5
+  strict_supercell: false
+
+grid:
+  spacing_A: 0.11
+  # Optional explicit override: dims: [240, 240, 64]
+  dims: null
+  max_grid_dim: 256
+  warn_spacing_A: 0.13
+
+target:
+  backend: mace
+  model: medium          # MACE-MP alias ("small", "medium", "large") or local .model path
+  device: auto           # "auto", "cuda", "cuda:0", or "cpu"
+  dtype: float32         # Message passing dtype; node_energy reduction always uses float64
+  dispersion: true
+  dispersion_xc: pbe
+  mace_chunk: null       # null picks a conservative batch chunk from VRAM and atom count
+  # Enable ONLY for trusted legacy checkpoints on PyTorch >= 2.6 if torch.load raises weights_only errors.
+  weights_only_compat: false
+
+output:
+  cache_dir: distill_cache
+  force_recompute: false
+  verbose: true
+  # Optional extra portable outputs written right after distillation / cache lookup:
+  export_2b_csv: ""
+  export_cube_dir: ""
+  export_cube_unit: kJ/mol

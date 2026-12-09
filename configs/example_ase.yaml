@@ -1,0 +1,41 @@
+# Example YAML configuration wrapping any ASE Calculator (SevenNet, Orb, MatterSim, MACE, LJ, ...).
+
+seed: 20260001
+
+framework:
+  cif_path: path/to/framework.cif
+  supercell: auto
+  auto_min_r_cut_gg_A: 6.5
+
+guest:
+  preset: ch4
+
+two_body:
+  enabled: true
+  n_samples: 192
+  cv_folds: 0
+
+grid:
+  spacing_A: 0.11
+  max_grid_dim: 256
+
+target:
+  backend: ase
+  model: sevennet-0
+  device: auto
+  # Format: "module.path:ClassOrFactoryName"
+  # Replace with any installed ASE calculator, e.g.:
+  #   ase_factory: sevenn.calculator:SevenNetCalculator
+  #   ase_kwargs: {model: 7net-0, device: cuda}
+  ase_factory: ase.calculators.lj:LennardJones
+  ase_kwargs:
+    epsilon: 0.0103
+    sigma: 3.40
+    rc: 8.0
+  isolated_box_A: 30.0
+
+output:
+  cache_dir: distill_cache
+  export_2b_csv: distill_cache/lut_2b.csv
+  export_cube_dir: distill_cache/cubes
+  export_cube_unit: kJ/mol
