@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 from typing import Optional, Sequence
 import sys
 
+from .analysis import compare_caches, sample_adsorption_sites, widom_insertion
 from .config import DistillConfig, dump_config_yaml, load_config
 from .distill import derive_only_1b_cache, distill_from_config, load_distill_cache
 from .export import export_1b_cube, export_2b_csv
@@ -41,10 +43,50 @@ def _build_parser() -> argparse.ArgumentParser:
     p_1b.add_argument("cache_npz", help="Path to full 1B+2B distilled .npz file.")
     p_1b.add_argument("--cache-dir", default=None, help="Output directory (defaults to source cache directory).")
 
+    p_widom = sub.add_parser("widom", help="Estimate Henry coefficient (K_H) and Q_st^0 via Widom insertion.")
+    p_widom.add_argument("cache_npz", help="Path to distilled .npz file.")
+    p_widom.add_argument("-T", "--temperature", type=float, default=298.15, help="Temperature in Kelvin (default: 298.15).")
+    p_widom.add_argument("-n", "--trials", type=int, default=50_000, help="Total random insertion trials (default: 50000).")
+    p_widom.add_argument("--blocks", type=int, default=5, help="Number of blocks for SEM estimation (default: 5).")
+    p_widom.add_argument("--seed", type=int, default=0, help="Random seed (default: 0).")
+    p_widom.add_argument("--batch-size", type=int, default=8192, help="Trial poses evaluated per batch (default: 8192).")
+    p_widom.add_argument("--out-json", default=None, help="Optional path to save full JSON results.")
+    p_widom.add_argument("--cif", default=None, help="Optional framework CIF path for legacy cuda-mof-gcmc caches.")
+    p_widom.add_argument("--guest", default=None, help="Optional guest preset name for legacy caches.")
+
+    p_sites = sub.add_parser("sample-sites", help="Rank and export distinct lowest-energy 1B binding poses.")
+    p_sites.add_argument("cache_npz", help="Path to distilled .npz file.")
+    p_sites.add_argument("-k", "--top-k", type=int, default=10, help="Maximum distinct poses to keep (default: 10).")
+    p_sites.add_argument("-n", "--trials", type=int, default=20_000, help="Random trial poses to screen (default: 20000).")
+    p_sites.add_argument("--min-sep", type=float, default=1.5, help="Minimum periodic COM separation in Angstrom (default: 1.5).")
+    p_sites.add_argument("--seed", type=int, default=0, help="Random seed (default: 0).")
+    p_sites.add_argument("-o", "--output", default=None, help="Output structure path (e.g., candidates.extxyz or site.cif).")
+    p_sites.add_argument("--cif", default=None, help="Optional framework CIF path for legacy cuda-mof-gcmc caches.")
+    p_sites.add_argument("--guest", default=None, help="Optional guest preset name for legacy caches.")
+
+    p_cmp = sub.add_parser("compare", help="Compare accessible 1B grids and deployed 2B LUTs of two caches (A - B).")
+    p_cmp.add_argument("cache_a", help="Path to first distilled .npz file (A).")
+    p_cmp.add_argument("cache_b", help="Path to second distilled .npz file (B).")
+    p_cmp.add_argument(
+        "--energy-cutoff",
+        type=float,
+        default=10.0,
+        help="Include voxels where min(U_A, U_B) <= cutoff in kJ/mol (default: 10.0).",
+    )
+    p_cmp.add_argument("--out-json", default=None, help="Optional path to save full JSON comparison.")
+
     p_init = sub.add_parser("init-config", help="Write a default YAML configuration file.")
     p_init.add_argument("out_yaml", help="Destination YAML file path.")
     p_init.add_argument("--backend", choices=["mace", "ase"], default="mace", help="Target backend preset.")
     return p
+
+
+def _fmt_pm(val: Optional[float], sem: Optional[float], spec: str) -> str:
+    if val is None:
+        return "N/A"
+    if sem is None:
+        return format(val, spec)
+    return f"{format(val, spec)} +/- {format(sem, spec)}"
 
 
 def _cmd_inspect(cache_npz: str) -> int:
@@ -97,6 +139,99 @@ def _cmd_inspect(cache_npz: str) -> int:
     return 0
 
 
+def _cmd_widom(args: argparse.Namespace) -> int:
+    res = widom_insertion(
+        args.cache_npz,
+        temperature_K=args.temperature,
+        n_trials=args.trials,
+        n_blocks=args.blocks,
+        seed=args.seed,
+        batch_size=args.batch_size,
+        cif_path=args.cif,
+        guest=args.guest,
+    )
+    print(f"Guest         : {res['guest_name']} | T = {res['temperature_K']:.2f} K | blocks = {res['n_blocks']}")
+    print(f"Legal trials  : {res['n_legal']}/{res['n_trials']} ({100.0 * res['legal_fraction']:.2f}%)")
+    if res["framework_density_kg_m3"] is not None:
+        print(f"Density       : {res['framework_density_kg_m3']:.2f} kg/m^3 (V = {res['unit_cell_volume_A3']:.2f} A^3)")
+    print(f"K_H (dimless) : {_fmt_pm(res['kh_dimensionless'], res['kh_dimensionless_sem'], '.4e')}")
+    print(f"K_H           : {_fmt_pm(res['kh_mol_kg_pa'], res['kh_mol_kg_pa_sem'], '.4e')} mol/(kg*Pa)")
+    print(f"K_H           : {_fmt_pm(res['kh_mmol_g_bar'], res['kh_mmol_g_bar_sem'], '.4e')} mmol/(g*bar)")
+    print(f"Q_st^0        : {_fmt_pm(res['qst0_kJ_mol'], res['qst0_kJ_mol_sem'], '.3f')} kJ/mol")
+    if res["min_energy_kJ_mol"] is not None:
+        print(f"Min U_1B      : {res['min_energy_kJ_mol']:.3f} kJ/mol")
+    if args.out_json:
+        dst = Path(args.out_json)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_text(json.dumps(res, indent=2), encoding="utf-8")
+        print(f"Wrote {dst}")
+    return 0
+
+
+def _cmd_sample_sites(args: argparse.Namespace) -> int:
+    res = sample_adsorption_sites(
+        args.cache_npz,
+        top_k=args.top_k,
+        n_trials=args.trials,
+        min_sep_A=args.min_sep,
+        seed=args.seed,
+        out_path=args.output,
+        cif_path=args.cif,
+        guest=args.guest,
+    )
+    cands = res["candidates"]
+    print(
+        f"Found {len(cands)} distinct site(s) (requested {res['top_k_requested']}, min_sep={res['min_sep_A']:.2f} A) "
+        f"from {res['n_legal']}/{res['n_trials']} legal trials:"
+    )
+    for c in cands:
+        fx, fy, fz = c["center_frac"]
+        print(f"  #{c['rank']:02d}  U_1B = {c['u_1b_kJ_mol']:8.3f} kJ/mol  frac = ({fx:.4f}, {fy:.4f}, {fz:.4f})")
+    if res["written_files"]:
+        if len(res["written_files"]) == 1:
+            print(f"Wrote {res['written_files'][0]}")
+        else:
+            print(f"Wrote {len(res['written_files'])} files: {res['written_files'][0]} .. {res['written_files'][-1]}")
+    return 0
+
+
+def _cmd_compare(args: argparse.Namespace) -> int:
+    res = compare_caches(args.cache_a, args.cache_b, energy_cutoff_kJ_mol=args.energy_cutoff)
+    print(f"Cache A : {res['cache_a']['model']} ({str(res['cache_a']['sha256'] or '')[:16]}, guest={res['cache_a']['guest']})")
+    print(f"Cache B : {res['cache_b']['model']} ({str(res['cache_b']['sha256'] or '')[:16]}, guest={res['cache_b']['guest']})")
+    if not res["same_structure"] or not res["same_guest"]:
+        print("Warning : caches differ in structure_sha256 and/or guest_name.")
+    print(f"1B grid diff (A - B, min(U_A, U_B) <= {res['energy_cutoff_kJ_mol']:.1f} kJ/mol, shape={res['grid_shape']}):")
+    for ch in res["channels"]:
+        if ch["n_voxels"] == 0:
+            print(f"  ch {ch['channel']} ({ch['symbol']}): 0 voxels within cutoff")
+            continue
+        r_str = "N/A" if ch["pearson_r"] is None else f"{ch['pearson_r']:.4f}"
+        print(
+            f"  ch {ch['channel']} ({ch['symbol']}): {100.0 * ch['voxel_fraction']:5.1f}% voxels | "
+            f"mean={ch['mean_diff_kJ_mol']:+.3f}, MAE={ch['mae_kJ_mol']:.3f}, "
+            f"RMSE={ch['rmse_kJ_mol']:.3f}, max|d|={ch['max_abs_diff_kJ_mol']:.3f} kJ/mol, r={r_str}"
+        )
+    tb = res["two_body"]
+    print(
+        f"2B scale: s_LJ {tb['gg_lj_scale_a']:.4f} vs {tb['gg_lj_scale_b']:.4f} | "
+        f"s_q {tb['gg_q_scale_a']:.4f} vs {tb['gg_q_scale_b']:.4f}"
+    )
+    if tb["lut_diff"] is not None:
+        ld = tb["lut_diff"]
+        print(
+            f"2B LUT  : [{ld['r_range_A'][0]:.2f}, {ld['r_range_A'][1]:.2f}] A | "
+            f"mean={ld['mean_diff_kJ_mol']:+.3f}, MAE={ld['mae_kJ_mol']:.3f}, "
+            f"RMSE={ld['rmse_kJ_mol']:.3f}, max|d|={ld['max_abs_diff_kJ_mol']:.3f} kJ/mol"
+        )
+    if args.out_json:
+        dst = Path(args.out_json)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_text(json.dumps(res, indent=2), encoding="utf-8")
+        print(f"Wrote {dst}")
+    return 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -120,6 +255,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         out = derive_only_1b_cache(args.cache_npz, cache_dir=args.cache_dir)
         print(f"Wrote {out['cache_npz_path']}")
         return 0
+    if args.command == "widom":
+        return _cmd_widom(args)
+    if args.command == "sample-sites":
+        return _cmd_sample_sites(args)
+    if args.command == "compare":
+        return _cmd_compare(args)
     if args.command == "init-config":
         cfg = DistillConfig()
         cfg.framework.cif_path = "path/to/framework.cif"

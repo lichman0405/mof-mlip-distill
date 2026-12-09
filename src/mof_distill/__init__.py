@@ -1,5 +1,6 @@
 """Standalone 1B+2B MLIP self-distillation library for rigid-guest adsorption."""
 
+from .analysis import compare_caches, sample_adsorption_sites, widom_insertion
 from .config import (
     DISTILL_VERSION,
     SCHEMA_NAME,
@@ -82,4 +83,7 @@ __all__ = [
     "DistilledPotential",
     "export_2b_csv",
     "export_1b_cube",
+    "widom_insertion",
+    "sample_adsorption_sites",
+    "compare_caches",
 ]

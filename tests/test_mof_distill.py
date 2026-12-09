@@ -26,6 +26,7 @@ from mof_distill import (
     check_pair_gg_hard_core,
     check_state_hard_core,
     cli,
+    compare_caches,
     config_from_dict,
     derive_only_1b_cache,
     distill,
@@ -35,7 +36,9 @@ from mof_distill import (
     load_config,
     load_guest,
     mic_min_r2_frac_exact,
+    sample_adsorption_sites,
     tricubic_periodic,
+    widom_insertion,
 )
 from mof_distill._utils import EV_TO_K, K_TO_KJMOL, load_framework_cif
 from mof_distill.distill import make_distilled_guest_spec, unscaled_gg_pair_energy_K
@@ -456,3 +459,154 @@ def test_eval_ase_nonlinear_guest_h2o(tmp_path: Path):
     u_ase, ov_ase = pot.eval_ase(combined, unit="kJ/mol")
     assert not ov_ase
     assert u_ase == pytest.approx(u_st, abs=1e-5)
+
+
+def test_batch_fw_overlap_matches_scalar_triclinic():
+    from mof_distill.analysis import _batch_fw_overlap_mask
+
+    H = np.array([[6.2, 0.0, 0.0], [4.9, 3.8, 0.0], [2.4, 2.7, 4.1]])
+    inv_H = np.linalg.inv(H)
+    fw_frac = np.array([[0.0, 0.0, 0.0], [0.4, 0.6, 0.5]])
+    site_Z = np.array([0, 6, 1])
+    rule = HardCoreRule(fw_h_A=1.20, fw_heavy_A=1.48, gg_A=0.50, virtual_sites_excluded=True)
+    rng = np.random.default_rng(123)
+    site_pos = rng.random((100, 3, 3)) @ H
+    got = _batch_fw_overlap_mask(site_pos, site_Z, fw_frac, H, inv_H, rule, atom_chunk=8)
+    ref = np.array(
+        [check_mol_fw_hard_core(site_pos[i], site_Z, fw_frac, H, inv_H, rule) for i in range(100)],
+        dtype=bool,
+    )
+    assert np.array_equal(got, ref)
+
+
+def test_widom_analytical_and_zero_legal(tmp_path: Path):
+    u0_kj = -10.0
+    u0_K = u0_kj / K_TO_KJMOL
+    T_K = 300.0
+    pot_empty = DistilledPotential(
+        grids_u_lj=np.full((1, 8, 8, 8), u0_K, dtype=np.float32),
+        gg_com_lut_K=np.zeros(16, dtype=np.float32),
+        gg_lj_scale=1.0,
+        gg_q_scale=1.0,
+        gg_lut_rmin_A=2.0,
+        gg_lut_rmax_A=5.0,
+        r_cut_gg_A=5.0,
+        dsf_alpha=0.20,
+        H_unit=np.diag([10.0, 10.0, 10.0]),
+        supercell=(1, 1, 1),
+        fw_unit_frac=np.zeros((0, 3), dtype=np.float64),
+        fw_unit_Z=np.zeros(0, dtype=np.int32),
+        guest=load_guest("ar"),
+        hard_core=HardCoreRule(),
+    )
+    res = widom_insertion(pot_empty, temperature_K=T_K, n_trials=500, n_blocks=5, seed=7)
+    u0_f32_K = float(np.float32(u0_K))
+    assert res["n_legal"] == 500
+    assert res["kh_dimensionless"] == pytest.approx(math.exp(-u0_f32_K / T_K), rel=1e-6)
+    assert res["qst0_kJ_mol"] == pytest.approx((T_K - u0_f32_K) * K_TO_KJMOL, abs=1e-4)
+    assert res["kh_mol_kg_pa"] is None
+
+    # Huge hard-core radius rejects all trials cleanly
+    pot_blocked = DistilledPotential(
+        grids_u_lj=np.zeros((1, 8, 8, 8), dtype=np.float32),
+        gg_com_lut_K=np.zeros(16, dtype=np.float32),
+        gg_lj_scale=1.0,
+        gg_q_scale=1.0,
+        gg_lut_rmin_A=2.0,
+        gg_lut_rmax_A=5.0,
+        r_cut_gg_A=5.0,
+        dsf_alpha=0.20,
+        H_unit=np.diag([10.0, 10.0, 10.0]),
+        supercell=(1, 1, 1),
+        fw_unit_frac=np.array([[0.5, 0.5, 0.5]]),
+        fw_unit_Z=np.array([12], dtype=np.int32),
+        guest=load_guest("ar"),
+        hard_core=HardCoreRule(fw_heavy_A=12.0),
+    )
+    res_blk = widom_insertion(pot_blocked, temperature_K=T_K, n_trials=200, n_blocks=4, seed=1)
+    assert res_blk["n_legal"] == 0
+    assert res_blk["kh_mol_kg_pa"] == 0.0
+    assert res_blk["qst0_kJ_mol"] is None
+
+
+def test_widom_sample_sites_and_compare_cli(tmp_path: Path):
+    import json
+    from ase.io import read as ase_read
+
+    cif = _write_cage_cif(tmp_path / "cage_a.cif", box=11.0)
+    uc, _, _ = load_framework_cif(cif)
+    guest = load_guest("co2")
+    t_a = _Synthetic2BTarget(uc, (2, 2, 2), guest, residual_amp_K=-120.0)
+    res_a = distill(
+        cif_path=cif,
+        guest=guest,
+        target=t_a,
+        supercell=(2, 2, 2),
+        cache_dir=tmp_path / "c_a",
+        only_1b=False,
+        n_1b=32,
+        n_2b=24,
+        grid_dims=(12, 12, 12),
+        seed=5,
+        verbose=False,
+    )
+    p_a = Path(res_a["cache_npz_path"])
+
+    # Create a shifted copy B (+2.5 kJ/mol on 1B grids, +1.0 kJ/mol on LUT)
+    p_b = tmp_path / "c_b" / "shifted.npz"
+    p_b.parent.mkdir(parents=True, exist_ok=True)
+    shift_1b_K = 2.5 / K_TO_KJMOL
+    shift_2b_K = 1.0 / K_TO_KJMOL
+    np.savez(
+        p_b,
+        grids_u_lj=(res_a["grids_u_lj"].astype(np.float64) - shift_1b_K).astype(np.float32),
+        gg_com_lut_K=(res_a["gg_com_lut_K"].astype(np.float64) - shift_2b_K).astype(np.float32),
+    )
+    p_b.with_suffix(".json").write_text(p_a.with_suffix(".json").read_text(encoding="utf-8"), encoding="utf-8")
+
+    # Widom CLI + JSON output + unit identity (1 mol/(kg*Pa) == 1e5 mmol/(g*bar))
+    w_json = tmp_path / "widom.json"
+    assert cli.main(["widom", str(p_a), "-T", "298.15", "-n", "1200", "--blocks", "4", "--out-json", str(w_json)]) == 0
+    w_data = json.loads(w_json.read_text(encoding="utf-8"))
+    assert w_data["n_legal"] > 0
+    assert w_data["kh_mmol_g_bar"] == pytest.approx(w_data["kh_mol_kg_pa"] * 1.0e5, rel=1e-12)
+    assert math.isfinite(w_data["qst0_kJ_mol"])
+
+    # sample-sites CLI: multi-frame extxyz and auto-numbered single-frame CIFs, sorted & separated
+    extxyz = tmp_path / "cands.extxyz"
+    assert cli.main(["sample-sites", str(p_a), "-k", "5", "-n", "2000", "--min-sep", "2.0", "-o", str(extxyz)]) == 0
+    frames = ase_read(str(extxyz), index=":")
+    assert len(frames) == 5
+    energies = [f.info["u_1b_kJ_mol"] for f in frames]
+    assert energies == sorted(energies)
+
+    cif_out = tmp_path / "cifs" / "site.cif"
+    sites = sample_adsorption_sites(p_a, top_k=3, n_trials=2000, min_sep_A=2.0, seed=0, out_path=cif_out)
+    assert len(sites["written_files"]) == 3
+    assert all(Path(fp).is_file() for fp in sites["written_files"])
+    H_u = np.asarray(uc.get_cell(), dtype=np.float64)
+    fracs = np.array([c["center_frac"] for c in sites["candidates"]])
+    for i in range(len(fracs)):
+        for j in range(i + 1, len(fracs)):
+            d2 = float(mic_min_r2_frac_exact(fracs[i] - fracs[j], H_u, r_cut=2.0))
+            assert math.sqrt(d2) >= 2.0 - 1e-9
+
+    # compare CLI + self-comparison + exact shift check
+    self_cmp = compare_caches(p_a, p_a, energy_cutoff_kJ_mol=1e6)
+    assert all(ch["mae_kJ_mol"] == 0.0 for ch in self_cmp["channels"])
+
+    c_json = tmp_path / "cmp.json"
+    assert cli.main(["compare", str(p_a), str(p_b), "--energy-cutoff", "1e6", "--out-json", str(c_json)]) == 0
+    c_data = json.loads(c_json.read_text(encoding="utf-8"))
+    for ch in c_data["channels"]:
+        assert ch["mean_diff_kJ_mol"] == pytest.approx(2.5, abs=1e-2)
+        assert ch["mae_kJ_mol"] == pytest.approx(2.5, abs=1e-2)
+    assert c_data["two_body"]["lut_diff"]["mean_diff_kJ_mol"] == pytest.approx(1.0, abs=1e-2)
+
+    # Shape mismatch must raise
+    p_bad = tmp_path / "c_bad" / "bad.npz"
+    p_bad.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(p_bad, grids_u_lj=np.zeros((2, 8, 8, 8), dtype=np.float32), gg_com_lut_K=np.zeros(128, dtype=np.float32))
+    p_bad.with_suffix(".json").write_text(p_a.with_suffix(".json").read_text(encoding="utf-8"), encoding="utf-8")
+    with pytest.raises(ValueError, match="different shapes"):
+        compare_caches(p_a, p_bad)

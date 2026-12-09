@@ -27,10 +27,10 @@ This tool bridges direct MLIP adsorption sampling (accurate, but expensive per s
 | Use case | How it fits | Available today |
 | --- | --- | --- |
 | **Proposal potential for MLIP GCMC / Nested MC** | Generate high-probability candidate moves cheaply and reweight/accept with the exact target MLIP so the true Boltzmann distribution is preserved | CLI `run` / `derive-1b` + `.npz`/`.json` output (pair with an external engine such as `cuda-mof-gcmc`) |
-| **Zero-loading Widom insertion ($K_H$, $Q_{st}^0$) & screening** | Evaluate large batches of rigid single-molecule insertions without precomputing CIF partial charges (electroneutral Ewald fits effective charges automatically) | CLI `run` builds the grid; Widom loop via Python API (see [docs/usage.md](docs/usage.md#recipe-widom-insertion)) |
-| **Binding-site mapping & DFT initial guesses** | Inspect low-energy pockets in 3D (VESTA) or pre-rank rigid poses before DFT relaxation instead of manual placement | CLI `export-cube` for VESTA; pose ranking via Python API (see [docs/usage.md](docs/usage.md#recipe-rank-low-energy-adsorption-sites)) |
+| **Zero-loading Widom insertion ($K_H$, $Q_{st}^0$) & screening** | Evaluate large batches of rigid single-molecule insertions without precomputing CIF partial charges (electroneutral Ewald fits effective charges automatically) | CLI `widom` (block-averaged SEM + optional JSON output) & Python `widom_insertion()` |
+| **Binding-site mapping & DFT initial guesses** | Inspect low-energy pockets in 3D (VESTA) or pre-rank distinct rigid poses before DFT relaxation instead of manual placement | CLI `export-cube` (VESTA) + `sample-sites` (`.extxyz` / numbered `.cif`) & Python `sample_adsorption_sites()` |
 | **Multi-temperature / multi-pressure reuse** | Distilled potentials depend only on framework, guest, and model weights—fit once, reuse across full isotherms via SHA-256 disk caching | CLI `run` (automatic cache reuse) |
-| **Side-by-side comparison across MLIPs** | Swap MACE, SevenNet, Orb, MatterSim, or fine-tuned checkpoints through the ASE wrapper to compare energy landscapes and 2B residuals | CLI `run` + `inspect` / `export-2b` + Python comparison snippet |
+| **Side-by-side comparison across MLIPs** | Swap MACE, SevenNet, Orb, MatterSim, or fine-tuned checkpoints through the ASE wrapper to compare accessible 1B energy grids and 2B residuals | CLI `compare` (plus `inspect` / `export-2b`) & Python `compare_caches()` |
 | **Fast approximate adsorption isotherms** | Feed `.npz` grids and the 2B LUT directly into a rigid-body GCMC engine for exploratory trends (reweight with the target MLIP for production accuracy) | External GCMC engine reading `.npz` + `.json` |
 
 ## Scope and Limitations
@@ -95,6 +95,14 @@ Derive a bit-identical 1B-only cache from an existing 1B+2B cache without re-run
 
 ```bash
 mof-distill derive-1b distill_cache/distill_<16-hex-sha>.npz
+```
+
+Estimate zero-loading Henry coefficient ($K_H$) and adsorption heat ($Q_{st}^0$), extract distinct low-energy binding poses for DFT, or compare two distilled MLIPs:
+
+```bash
+mof-distill widom distill_cache/distill_<16-hex-sha>.npz -T 298.15 -n 50000
+mof-distill sample-sites distill_cache/distill_<16-hex-sha>.npz -k 10 --min-sep 1.5 -o candidates.extxyz
+mof-distill compare distill_cache/distill_<modelA>.npz distill_cache/distill_<modelB>.npz
 ```
 
 ### 2. Python API with Any ASE Calculator

@@ -29,10 +29,10 @@
 | 应用场景 | 说明 | 当前支持方式 |
 | --- | --- | --- |
 | **给 MLIP 级 GCMC / 嵌套 MC 做提议势** | 先用轻量 1B 网格 + 2B 查表批量生成贴近真实分布的候选构型，再交给原 MLIP 重加权或做接受/拒绝，严格保留原 MLIP 热力学分布 | CLI `run` / `derive-1b` 生成 `.npz` + `.json`，配合外部引擎（如 `cuda-mof-gcmc`）使用 |
-| **零负载性质（Widom 插入）与高通量初筛** | 计算亨利系数（$K_H$）、零负载吸附热（$Q_{st}^0$）并排序材料；无需提前算 DDEC/QEq 偏电荷（电中性 Ewald 会自动拟有效电荷） | CLI `run` 负责建网格；Widom 采样通过 Python API 调用（见 [docs/usage.zh-CN.md](docs/usage.zh-CN.md#示例widom-插入计算-kh-与-qst0)） |
-| **优先吸附位点可视化与 DFT 初猜筛选** | 把 1B 网格导出为 `.cube` 拖进 VESTA 看孔道能量分布；或在 DFT 优化前先批量挑出低能初始吸附构型 | CLI `export-cube` 直接支持可视化；低能构型筛选通过 Python API 调用（见 [docs/usage.zh-CN.md](docs/usage.zh-CN.md#示例筛选低能吸附位点作为-dft-初猜)） |
+| **零负载性质（Widom 插入）与高通量初筛** | 计算亨利系数（$K_H$）、零负载吸附热（$Q_{st}^0$）并排序材料；无需提前算 DDEC/QEq 偏电荷（电中性 Ewald 会自动拟有效电荷） | CLI `widom`（带分块标准误及可选 JSON 导出）与 Python `widom_insertion()` |
+| **优先吸附位点可视化与 DFT 初猜筛选** | 把 1B 网格导出为 `.cube` 拖进 VESTA 看孔道能量分布；或在 DFT 优化前先批量挑出去重后的低能初始吸附构型 | CLI `export-cube`（VESTA）+ `sample-sites`（`.extxyz` / 自动编号 `.cif`）与 Python `sample_adsorption_sites()` |
 | **多温度、多压力扫描直接复用** | 蒸馏结果只取决于框架、气体和模型权重，与温压无关；算一次按 SHA-256 缓存，后续多个 $(T, P)$ 点直接复用 | CLI `run`（自动命中缓存） |
-| **横向对比不同机器学习势** | 通过通用 ASE 接口切换 MACE、SevenNet、Orb、MatterSim 或微调权重，快速对比势能面深浅、吸附位点偏好与 2B 残差趋势 | CLI `run` + `inspect` / `export-2b` 配合 Python 对比脚本 |
+| **横向对比不同机器学习势** | 通过通用 ASE 接口切换 MACE、SevenNet、Orb、MatterSim 或微调权重，快速对比可及孔道 1B 势能面与 2B 残差差异 | CLI `compare`（配合 `inspect` / `export-2b`）与 Python `compare_caches()` |
 | **近似代理势快速估等温线** | 探索阶段可直接将导出的 `.npz` 网格和 2B 查表喂给刚体 GCMC 估量级与曲线形状（需要精确发表级数值时建议套回 Nested MC 或抽样校核） | 需外部刚体 GCMC 引擎读取 `.npz` + `.json` |
 
 ## 适用边界（请先看）
@@ -97,6 +97,14 @@ mof-distill export-cube distill_cache/distill_<16位哈希>.npz grid_ch0.cube --
 
 ```bash
 mof-distill derive-1b distill_cache/distill_<16位哈希>.npz
+```
+
+直接计算零负载亨利系数（$K_H$）与吸附热（$Q_{st}^0$）、导出低能 DFT 初猜构型，或对比两个 MLIP 的蒸馏结果：
+
+```bash
+mof-distill widom distill_cache/distill_<16位哈希>.npz -T 298.15 -n 50000
+mof-distill sample-sites distill_cache/distill_<16位哈希>.npz -k 10 --min-sep 1.5 -o candidates.extxyz
+mof-distill compare distill_cache/distill_<modelA>.npz distill_cache/distill_<modelB>.npz
 ```
 
 ### 2. 在 Python 里接入任意 ASE Calculator

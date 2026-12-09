@@ -18,8 +18,11 @@
 | `export-2b <cache.npz> <out.csv>` | 导出 2B 质心距离残差查表（列：`r_com_A, delta_u_K, delta_u_kJ_mol`） | — |
 | `export-cube <cache.npz> <out.cube>` | 导出单个 1B 通道为 Gaussian `.cube` 文件（坐标与步长向量为 Bohr，可用 VESTA 打开） | `--channel 0`、`--unit {K,kJ/mol,eV}`（默认 `kJ/mol`）、`--cif <path>`（仅读取旧版 `cuda-mof-gcmc` 缓存时需要） |
 | `derive-1b <cache.npz>` | 从已有 1B+2B 缓存零成本派生 1B-only 缓存（原样复制 `grids_u_lj`，置 `gg_lj_scale=1.0`、`gg_q_scale=1.0`、`gg_com_lut_K=0`） | `--cache-dir <dir>`（默认与源文件同目录） |
+| `widom <cache.npz>` | 通过 Widom 插入估算亨利系数 $K_H$（无量纲、`mol/(kg·Pa)`、`mmol/(g·bar)`）与零负载吸附热 $Q_{st}^0$（`kJ/mol`），带分块标准误 | `-T/--temperature 298.15`、`-n/--trials 50000`、`--blocks 5`、`--seed 0`、`--batch-size 8192`、`--out-json <path>`、`--cif <path>`、`--guest <name>` |
+| `sample-sites <cache.npz>` | 在单胞内随机采样刚体构型，按周期最小像间距去重并导出前 `top_k` 个最低能位点（`.cif`/`.vasp` 等单帧格式自动编号输出） | `-k/--top-k 10`、`-n/--trials 20000`、`--min-sep 1.5`、`--seed 0`、`-o/--output <path>`、`--cif <path>`、`--guest <name>` |
+| `compare <cache_a.npz> <cache_b.npz>` | 对比两个蒸馏缓存的可及孔道 1B 网格（`min(U_A, U_B) <= cutoff`）及 2B 缩放因子 / 残差 LUT（差值为 `A - B`，单位 `kJ/mol`） | `--energy-cutoff 10.0`、`--out-json <path>` |
 
-> **哪些场景目前没有单独的 CLI 子命令？** `mof-distill` 本身只负责蒸馏、检查和导出，不包含完整的 GCMC / Nested MC 采样引擎（需对接 [cuda-mof-gcmc](https://github.com/lichman0405/cuda-mof-gcmc) 等外部程序）。Widom 插入计算、低能 DFT 初始构型挑选、以及两个 MLIP 势能面对比目前通过 Python API 完成，可直接参考 [第 4 节](#4-常见场景脚本示例)。
+> **范围说明**：有限负载下的完整 GCMC / Nested MC 等温线采样不包含在本库内，请将生成的 `.npz` + `.json` 交给 [cuda-mof-gcmc](https://github.com/lichman0405/cuda-mof-gcmc) 等外部采样引擎。
 
 ### 常用命令示例
 
@@ -42,6 +45,17 @@ mof-distill export-cube distill_cache/distill_0123456789abcdef.npz co2_C.cube --
 
 # 6. 零开销派生逐比特一致的 1B-only 消融缓存
 mof-distill derive-1b distill_cache/distill_0123456789abcdef.npz
+
+# 7. 在 298.15 K 下用 Widom 插入估算 K_H 与 Q_st^0，并将分块统计写入 JSON
+mof-distill widom distill_cache/distill_0123456789abcdef.npz -T 298.15 -n 50000 --blocks 5 --out-json widom_298K.json
+
+# 8. 筛选质心间距 >= 1.5 A 的前 10 个最低能位点，导出给 DFT 优化
+mof-distill sample-sites distill_cache/distill_0123456789abcdef.npz -k 10 -n 20000 --min-sep 1.5 -o dft_candidates.extxyz
+# 使用 .cif 等单帧格式时会自动拆分为 site_01.cif, site_02.cif, ...
+mof-distill sample-sites distill_cache/distill_0123456789abcdef.npz -k 5 --min-sep 1.5 -o sites/site.cif
+
+# 9. 对比同一框架、客体与网格尺寸下两个 MLIP 的蒸馏缓存
+mof-distill compare distill_cache/distill_<modelA>.npz distill_cache/distill_<modelB>.npz --energy-cutoff 10.0 --out-json diff.json
 ```
 
 ---
@@ -122,138 +136,38 @@ state = {
 
 能量单位支持 `"K"`、`"kJ/mol"`、`"eV"`。
 
+### 分析函数
+
+新增的三个 CLI 子命令都直接对应顶层导出的 Python 函数：
+
+- `widom_insertion(pot_or_path, temperature_K=298.15, n_trials=50_000, n_blocks=5, seed=0, batch_size=8192, cif_path=None, guest=None) -> dict`
+- `sample_adsorption_sites(pot_or_path, top_k=10, n_trials=20_000, min_sep_A=1.5, seed=0, batch_size=8192, out_path=None, cif_path=None, guest=None) -> dict`
+- `compare_caches(cache_a, cache_b, energy_cutoff_kJ_mol=10.0) -> dict`
+
 ---
 
-## 4. 常见场景脚本示例
-
-### 示例：Widom 插入计算 KH 与 Qst0
-
-基于已蒸馏的 1B 网格估算质量亨利系数 $K_H$（`mol / (kg·Pa)`）与零负载等量吸附热 $Q_{st}^0$（`kJ/mol`）：
+## 4. Python 调用示例
 
 ```python
-import math
-import numpy as np
-from ase.data import atomic_masses
-from mof_distill import DistilledPotential, check_mol_fw_hard_core
-from mof_distill.hard_core import quat_rotate_batch
+from mof_distill import compare_caches, sample_adsorption_sites, widom_insertion
 
-def random_quats(rng: np.random.Generator, n: int) -> np.ndarray:
-    u1 = rng.random(n)
-    u2 = 2.0 * math.pi * rng.random(n)
-    u3 = 2.0 * math.pi * rng.random(n)
-    s1, s2 = np.sqrt(1.0 - u1), np.sqrt(u1)
-    return np.stack([s2 * np.cos(u3), s1 * np.sin(u2), s1 * np.cos(u2), s2 * np.sin(u3)], axis=1)
+# 复用同一份 1B 网格扫多个温度下的 K_H 和 Q_st^0
+for T in (273.15, 298.15, 323.15):
+    w = widom_insertion("distill_cache/distill_<sha16>.npz", temperature_K=T, n_trials=50_000, n_blocks=5)
+    print(f"T={T:.2f} K | K_H={w['kh_mmol_g_bar']:.3e} +/- {w['kh_mmol_g_bar_sem']:.1e} mmol/(g*bar) | Q_st^0={w['qst0_kJ_mol']:.2f} kJ/mol")
 
-pot = DistilledPotential.from_cache("distill_cache/distill_<sha16>.npz")
-T_K = 298.15
-n_trials = 50_000
-rng = np.random.default_rng(0)
+# 导出前 10 个质心间距 >= 1.5 A 的最低能构型（每个元素 c['atoms'] 为 ASE Atoms）
+sites = sample_adsorption_sites(
+    "distill_cache/distill_<sha16>.npz",
+    top_k=10,
+    n_trials=20_000,
+    min_sep_A=1.5,
+    out_path="dft_candidates.extxyz",
+)
+print(sites["written_files"], sites["candidates"][0]["u_1b_kJ_mol"])
 
-centers = rng.random((n_trials, 3)) @ pot.H_unit
-quats = random_quats(rng, n_trials)
-local_xyz = pot.guest.all_local_positions()
-site_Z = pot.guest.all_atomic_numbers()
-offsets = local_xyz[None, :, :] if pot.guest.is_isotropic else quat_rotate_batch(quats, local_xyz)
-site_pos = centers[:, None, :] + offsets  # (n_trials, n_sites, 3)
-
-energies_K = []
-for i in range(n_trials):
-    if check_mol_fw_hard_core(site_pos[i], site_Z, pot.fw_unit_frac, pot.H_unit, pot.inv_H_unit, pot.hard_core, pot.perp_unit):
-        continue
-    u_i = 0.0
-    for s_idx, site in enumerate(pot.guest.sites):
-        if site.lj_type >= 0:
-            u_i += float(pot.eval_1b_points(site_pos[i, s_idx], channel=site.lj_type, unit="K"))
-    energies_K.append(u_i)
-
-u = np.asarray(energies_K, dtype=np.float64)
-u_min = float(np.min(u))
-w = np.exp(-(u - u_min) / T_K)
-mean_boltz = float(np.sum(w)) * math.exp(-u_min / T_K) / n_trials
-u_avg_K = float(np.sum(w * u) / np.sum(w))
-
-R = 8.31446261815324
-N_A = 6.02214076e23
-mass_kg = sum(atomic_masses[int(z)] for z in pot.fw_unit_Z) * 1e-3 / N_A
-vol_m3 = abs(float(np.linalg.det(pot.H_unit))) * 1e-30
-rho_kg_m3 = mass_kg / vol_m3
-
-kh_mol_kg_pa = mean_boltz / (rho_kg_m3 * R * T_K)
-qst0_kj_mol = (T_K - u_avg_K) * R * 1e-3
-print(f"K_H = {kh_mol_kg_pa:.3e} mol/(kg*Pa), Q_st^0 = {qst0_kj_mol:.2f} kJ/mol")
-```
-
-### 示例：筛选低能吸附位点作为 DFT 初猜
-
-在单胞内随机投点，按 1B 能量从低到高去重（质心间距不小于 `min_sep_A`），导出成 `extxyz` 供后续 DFT 优化：
-
-```python
-import math
-import numpy as np
-from ase import Atoms
-from ase.io import write as ase_write
-from mof_distill import DistilledPotential, check_mol_fw_hard_core, mic_min_r2_frac_exact
-from mof_distill.hard_core import quat_rotate_batch
-
-pot = DistilledPotential.from_cache("distill_cache/distill_<sha16>.npz")
-rng = np.random.default_rng(1)
-n_trials, top_k, min_sep_A = 20_000, 10, 1.5
-
-u1, u2, u3 = rng.random(n_trials), 2 * math.pi * rng.random(n_trials), 2 * math.pi * rng.random(n_trials)
-quats = np.stack([np.sqrt(u1) * np.cos(u3), np.sqrt(1 - u1) * np.sin(u2), np.sqrt(1 - u1) * np.cos(u2), np.sqrt(u1) * np.sin(u3)], axis=1)
-centers = rng.random((n_trials, 3)) @ pot.H_unit
-local_all = pot.guest.all_local_positions()
-site_Z = pot.guest.all_atomic_numbers()
-site_pos = centers[:, None, :] + (local_all[None, :, :] if pot.guest.is_isotropic else quat_rotate_batch(quats, local_all))
-
-u_all = np.zeros(n_trials, dtype=np.float64)
-for s_idx, site in enumerate(pot.guest.sites):
-    if site.lj_type >= 0:
-        u_all += pot.eval_1b_points(site_pos[:, s_idx, :], channel=site.lj_type, unit="kJ/mol")
-
-fw_uc = Atoms(numbers=pot.fw_unit_Z, scaled_positions=pot.fw_unit_frac, cell=pot.H_unit, pbc=True)
-real_mask = site_Z > 0
-guest_Z_real = site_Z[real_mask]
-
-selected_frames = []
-selected_fracs = []
-for idx in np.argsort(u_all):
-    if check_mol_fw_hard_core(site_pos[idx], site_Z, pot.fw_unit_frac, pot.H_unit, pot.inv_H_unit, pot.hard_core, pot.perp_unit):
-        continue
-    cf = centers[idx] @ pot.inv_H_unit
-    if selected_fracs:
-        df = np.asarray(selected_fracs) - cf[None, :]
-        if np.any(mic_min_r2_frac_exact(df, pot.H_unit, min_sep_A, pot.perp_unit) < min_sep_A ** 2):
-            continue
-    frame = fw_uc + Atoms(numbers=guest_Z_real, positions=site_pos[idx, real_mask])
-    frame.info["u_1b_kJ_mol"] = float(u_all[idx])
-    selected_frames.append(frame)
-    selected_fracs.append(cf)
-    if len(selected_frames) >= top_k:
-        break
-
-ase_write("dft_candidates.extxyz", selected_frames)
-print(f"已保存 {len(selected_frames)} 个候选构型；最低 U_1B = {selected_frames[0].info['u_1b_kJ_mol']:.2f} kJ/mol")
-```
-
-### 示例：横向对比两个 MLIP 的 1B 势能面
-
-对同一框架、客体和相同 `grid.dims` 分别蒸馏后，可直接统计可及孔道区域（例如任一模型能量 `<= 10 kJ/mol` 的格点）的差异：
-
-```python
-import numpy as np
-from mof_distill import load_distill_cache
-
-K_TO_KJMOL = 8.31446261815324e-3
-a = load_distill_cache("distill_cache/distill_<modelA>.npz")
-b = load_distill_cache("distill_cache/distill_<modelB>.npz")
-
-ga = a["grids_u_lj"].astype(np.float64) * K_TO_KJMOL
-gb = b["grids_u_lj"].astype(np.float64) * K_TO_KJMOL
-assert ga.shape == gb.shape, f"网格尺寸不一致: {ga.shape} vs {gb.shape}"
-
-for ch in range(ga.shape[0]):
-    mask = (ga[ch] <= 10.0) | (gb[ch] <= 10.0)
-    diff = ga[ch][mask] - gb[ch][mask]
-    print(f"ch {ch}: mean={diff.mean():+.2f}, MAE={np.abs(diff).mean():.2f}, RMSE={np.sqrt((diff**2).mean()):.2f} kJ/mol")
+# 对比相同 grid.dims 下两个模型的蒸馏缓存（差值为 A - B，单位 kJ/mol）
+diff = compare_caches("distill_cache/distill_<modelA>.npz", "distill_cache/distill_<modelB>.npz", energy_cutoff_kJ_mol=10.0)
+for ch in diff["channels"]:
+    print(ch["channel"], ch["symbol"], ch["mae_kJ_mol"], ch["pearson_r"])
 ```
